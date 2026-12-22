@@ -6,28 +6,80 @@ Three complementary modes over one catalog:
   * filter   - faceted structured filters (media type, tag, status, dates)
   * semantic - embedding cosine ranking ("natural language" / more-like-this)
 
-Facet counts are returned alongside results so the UI can render a live,
-drill-down sidebar.
+Catalog-wide facet counts are returned alongside results.
 """
 from __future__ import annotations
 
+import json
+from collections.abc import Iterable
 from typing import Optional
 
 from . import ai
 from .db import get_conn
 
 SORTS = {
-    "newest": "a.created_at DESC",
-    "oldest": "a.created_at ASC",
-    "name": "a.title ASC",
-    "largest": "a.size DESC",
+    "newest": "a.created_at DESC, a.id DESC",
+    "oldest": "a.created_at ASC, a.id ASC",
+    "name": "a.title ASC, a.id ASC",
+    "largest": "a.size DESC, a.id DESC",
 }
 
 
 def _fts_query(q: str) -> str:
     """Turn user text into a safe FTS5 prefix query."""
-    terms = [t for t in "".join(c if c.isalnum() or c.isspace() else " " for c in q).split() if t]
+    terms = "".join(c if c.isalnum() or c.isspace() else " " for c in q).split()
     return " ".join(f'"{t}"*' for t in terms)
+
+
+def _normalize_tags(names: Iterable[str]) -> set[str]:
+    return {name.strip().lower() for name in names if name.strip()}
+
+
+def _matching_assets(
+    *,
+    q: str = "",
+    media_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    collection_id: Optional[int] = None,
+    status: str = "active",
+    include_tag: Iterable[str] = (),
+    exclude_tag: Iterable[str] = (),
+) -> tuple[str, list]:
+    required = _normalize_tags(include_tag)
+    required.update(_normalize_tags((tag,) if tag else ()))
+    excluded = _normalize_tags(exclude_tag)
+    terms = _fts_query(q)
+    if required & excluded or (q.strip() and not terms):
+        return "0", []
+
+    where = ["a.status = ?"]
+    params: list = [status]
+    if terms:
+        where.append("a.id IN (SELECT rowid FROM asset_fts WHERE asset_fts MATCH ?)")
+        params.append(terms)
+    if media_type:
+        where.append("a.media_type = ?")
+        params.append(media_type)
+    if collection_id is not None:
+        where.append("""EXISTS (
+            SELECT 1 FROM collection_assets ca WHERE ca.collection_id = ? AND ca.asset_id = a.id
+        )""")
+        params.append(collection_id)
+    if required:
+        where.append("""NOT EXISTS (
+            SELECT 1 FROM json_each(?) wanted WHERE NOT EXISTS (
+                SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+                WHERE at.asset_id = a.id AND t.name = wanted.value
+            )
+        )""")
+        params.append(json.dumps(sorted(required)))
+    if excluded:
+        where.append("""NOT EXISTS (
+            SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+            WHERE at.asset_id = a.id AND t.name IN (SELECT value FROM json_each(?))
+        )""")
+        params.append(json.dumps(sorted(excluded)))
+    return " AND ".join(where), params
 
 
 def search(
@@ -41,41 +93,25 @@ def search(
     mode: str = "keyword",
     limit: int = 60,
     offset: int = 0,
+    include_tag: Iterable[str] = (),
+    exclude_tag: Iterable[str] = (),
 ) -> dict:
+    semantic = mode == "semantic" and bool(q.strip())
+    where, params = _matching_assets(
+        q="" if semantic else q, media_type=media_type, tag=tag,
+        collection_id=collection_id, status=status, include_tag=include_tag, exclude_tag=exclude_tag,
+    )
+    if semantic:
+        return _semantic_search(q, where, params, status, limit, offset)
+
     conn = get_conn()
-
-    # Semantic mode ranks the candidate pool by embedding similarity.
-    if mode == "semantic" and q.strip():
-        return _semantic_search(q, media_type, status, limit, offset)
-
-    where = ["a.status = ?"]
-    params: list = [status]
-    join = ""
-
-    if q.strip():
-        join += " JOIN asset_fts f ON f.rowid = a.id"
-        where.append("asset_fts MATCH ?")
-        params.append(_fts_query(q))
-    if media_type:
-        where.append("a.media_type = ?")
-        params.append(media_type)
-    if tag:
-        join += (" JOIN asset_tags at ON at.asset_id = a.id"
-                 " JOIN tags t ON t.id = at.tag_id AND t.name = ?")
-        params.append(tag.lower())
-    if collection_id:
-        join += " JOIN collection_assets ca ON ca.asset_id = a.id AND ca.collection_id = ?"
-        params.append(collection_id)
-
-    where_sql = " AND ".join(where)
-    order = "bm25(asset_fts)" if q.strip() else SORTS.get(sort, SORTS["newest"])
-
+    order = SORTS.get(sort, SORTS["newest"])
     total = conn.execute(
-        f"SELECT COUNT(*) AS c FROM assets a{join} WHERE {where_sql}", params
+        f"SELECT COUNT(*) AS c FROM assets a WHERE {where}", params
     ).fetchone()["c"]
 
     rows = conn.execute(
-        f"""SELECT a.* FROM assets a{join} WHERE {where_sql}
+        f"""SELECT a.* FROM assets a WHERE {where}
             ORDER BY {order} LIMIT ? OFFSET ?""",
         [*params, limit, offset],
     ).fetchall()
@@ -88,16 +124,11 @@ def search(
     }
 
 
-def _semantic_search(q, media_type, status, limit, offset) -> dict:
+def _semantic_search(q, where, params, status, limit, offset) -> dict:
     conn = get_conn()
     qvec = ai.embed(q)
-    where = ["status = ?", "embedding IS NOT NULL"]
-    params: list = [status]
-    if media_type:
-        where.append("media_type = ?")
-        params.append(media_type)
     rows = conn.execute(
-        f"SELECT * FROM assets WHERE {' AND '.join(where)}", params
+        f"SELECT a.* FROM assets a WHERE {where} AND a.embedding IS NOT NULL", params
     ).fetchall()
     scored = []
     for r in rows:
