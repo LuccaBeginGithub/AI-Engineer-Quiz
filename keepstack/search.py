@@ -11,11 +11,13 @@ Catalog-wide facet counts are returned alongside results.
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Iterable
 from typing import Optional
 
 from . import ai
 from .db import get_conn
+from .ingest import normalize_tag
 
 SORTS = {
     "newest": "a.created_at DESC, a.id DESC",
@@ -32,7 +34,7 @@ def _fts_query(q: str) -> str:
 
 
 def _normalize_tags(names: Iterable[str]) -> set[str]:
-    return {name.strip().lower() for name in names if name.strip()}
+    return set(filter(None, map(normalize_tag, names)))
 
 
 def _matching_assets(
@@ -122,6 +124,22 @@ def search(
         "facets": _facets(status),
         "mode": mode,
     }
+
+
+def export_rows(*, sort: str = "newest", **filters) -> sqlite3.Cursor:
+    """Select metadata and all tags in the same keyword order as the library."""
+    where, params = _matching_assets(**filters)
+    order = SORTS.get(sort, SORTS["newest"])
+    return get_conn().execute(
+        f"""SELECT a.uuid, a.title, a.description, a.filename, a.media_type,
+                   (SELECT json_group_array(name) FROM (
+                        SELECT t.name FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+                        WHERE at.asset_id = a.id ORDER BY t.name
+                   )) AS tags,
+                   a.created_at
+            FROM assets a WHERE {where} ORDER BY {order}""",
+        params,
+    )
 
 
 def _semantic_search(q, where, params, status, limit, offset) -> dict:

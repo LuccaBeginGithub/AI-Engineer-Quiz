@@ -6,6 +6,7 @@ single-page web client is served from the ``web/`` directory at the root.
 """
 from __future__ import annotations
 
+import csv
 import io
 import ipaddress
 import json
@@ -197,6 +198,18 @@ def list_assets(
     return search.search(**filters, mode=mode, limit=limit, offset=offset)
 
 
+@app.get("/api/assets/export.csv", response_class=Response)
+def export_assets(filters: dict = Depends(_asset_filters), user: dict = Depends(require_user)):
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(("uuid", "title", "description", "filename", "media_type", "tags", "created_at"))
+    writer.writerows(search.export_rows(**filters))
+    return Response(
+        output.getvalue(), media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="keepstack-assets.csv"'},
+    )
+
+
 def _get_asset_or_404(uuid: str) -> dict:
     row = get_conn().execute("SELECT * FROM assets WHERE uuid = ?", (uuid,)).fetchone()
     if not row:
@@ -244,7 +257,7 @@ def update_asset(uuid: str, request: Request, body: dict = Body(...),
         vals.extend([now_iso(), a["id"]])
         with transaction() as conn:
             conn.execute(f"UPDATE assets SET {', '.join(sets)} WHERE id = ?", vals)
-        ingest.reindex_fts(a["id"])
+            ingest.reindex_fts(a["id"], conn=conn)
         ingest.reindex_embedding(a["id"])
         log("asset.update", user=user, target_type="asset", target_id=uuid,
             detail=",".join(body.keys()), ip=client_ip(request))
@@ -300,7 +313,7 @@ def asset_similar(uuid: str, user: dict = Depends(require_user)):
 def add_tag(uuid: str, request: Request, body: dict = Body(...),
             user: dict = Depends(require_role("contributor"))):
     a = _get_asset_or_404(uuid)
-    name = (body.get("name") or "").strip().lower()
+    name = ingest.normalize_tag(body.get("name") or "")
     if not name:
         raise HTTPException(400, "Tag name required")
     with transaction() as conn:
@@ -308,7 +321,7 @@ def add_tag(uuid: str, request: Request, body: dict = Body(...),
         tid = conn.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()["id"]
         conn.execute("INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, source) VALUES (?,?,?)",
                      (a["id"], tid, "manual"))
-    ingest.reindex_fts(a["id"])
+        ingest.reindex_fts(a["id"], conn=conn)
     ingest.reindex_embedding(a["id"])
     log("tag.add", user=user, target_type="asset", target_id=uuid, detail=name)
     return {"ok": True}
@@ -320,8 +333,8 @@ def remove_tag(uuid: str, name: str, user: dict = Depends(require_role("contribu
     with transaction() as conn:
         conn.execute(
             "DELETE FROM asset_tags WHERE asset_id = ? AND tag_id = "
-            "(SELECT id FROM tags WHERE name = ?)", (a["id"], name.lower()))
-    ingest.reindex_fts(a["id"])
+            "(SELECT id FROM tags WHERE name = ?)", (a["id"], ingest.normalize_tag(name)))
+        ingest.reindex_fts(a["id"], conn=conn)
     return {"ok": True}
 
 
@@ -629,7 +642,7 @@ def set_custom_value(uuid: str, field_id: int, body: dict = Body(...),
             "INSERT INTO asset_custom_values (asset_id, field_id, value) VALUES (?,?,?) "
             "ON CONFLICT(asset_id, field_id) DO UPDATE SET value = excluded.value",
             (a["id"], field_id, body.get("value")))
-    ingest.reindex_fts(a["id"])
+        ingest.reindex_fts(a["id"], conn=conn)
     return {"ok": True}
 
 

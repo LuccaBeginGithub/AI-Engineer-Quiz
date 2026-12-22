@@ -10,6 +10,7 @@ here, once, at upload time.
 from __future__ import annotations
 
 import json
+import sqlite3
 import uuid as uuidlib
 from typing import BinaryIO, Optional
 
@@ -19,9 +20,13 @@ from .config import config
 from .db import get_conn, transaction
 
 
+def normalize_tag(name: str) -> str:
+    return name.strip().lower()
+
+
 def _set_tags(conn, asset_id: int, tags: list[tuple[str, float]], source: str) -> None:
     for name, confidence in tags:
-        name = name.strip().lower()
+        name = normalize_tag(name)
         if not name:
             continue
         conn.execute("INSERT OR IGNORE INTO tags (name) VALUES (?)", (name,))
@@ -32,9 +37,17 @@ def _set_tags(conn, asset_id: int, tags: list[tuple[str, float]], source: str) -
         )
 
 
-def reindex_fts(asset_id: int) -> None:
+def reindex_fts(asset_id: int, *, conn: Optional[sqlite3.Connection] = None) -> None:
     """Rebuild the FTS row for an asset from its current state."""
-    conn = get_conn()
+    if conn is not None:
+        _write_fts(conn, asset_id)
+        return
+    with transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _write_fts(conn, asset_id)
+
+
+def _write_fts(conn: sqlite3.Connection, asset_id: int) -> None:
     a = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
     if not a:
         return
@@ -61,7 +74,6 @@ def reindex_fts(asset_id: int) -> None:
             a["filename"] or "", " ".join(tags), meta_text, " ".join(custom),
         ),
     )
-    conn.commit()
 
 
 def reindex_embedding(asset_id: int) -> None:

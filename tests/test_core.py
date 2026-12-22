@@ -6,20 +6,15 @@ repository. Run with:  python -m pytest -q
 import io
 import json
 import os
-import tempfile
 from pathlib import Path
 
 import pytest
 
-os.environ["KEEPSTACK_DATA_DIR"] = tempfile.mkdtemp(prefix="keepstack-test-")
-os.environ["KEEPSTACK_AI_ENABLED"] = "false"
+from PIL import Image
 
-from PIL import Image  # noqa: E402
-
-from keepstack import ai, ingest, ocr, search, standards, storage, thumbnails, vision  # noqa: E402
-from keepstack.auth import (hash_password, make_token, role_at_least,  # noqa: E402
-                         verify_password, verify_token)
-from keepstack.db import get_conn, init_db  # noqa: E402
+from keepstack import ai, ingest, ocr, search, standards, storage, thumbnails, vision
+from keepstack.auth import hash_password, make_token, role_at_least, verify_password, verify_token
+from keepstack.db import get_conn, init_db
 
 
 def _img_bytes(color=(90, 130, 240), size=(400, 300)):
